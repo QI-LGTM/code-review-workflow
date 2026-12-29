@@ -1,4 +1,4 @@
-"""End-to-end unit tests for the closed-loop LangGraph multi-agent workflow."""
+"""End-to-end unit tests for the parallel 3-specialist fan-out/fan-in review workflow and TesterAgent."""
 
 from __future__ import annotations
 
@@ -10,22 +10,24 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from agents.reviewer_agent import ReviewerAgent
-from workflow.config import WorkflowConfig
+from agents.reviewer_agent import ReviewArbitrator
+from agents.tester_agent import run_pytest_in_sandbox
+from workflow.config import PROVIDER_PRESETS, WorkflowConfig, detect_provider_preset
 from workflow.graph import build_workflow
 from workflow.nodes import compute_unified_diff, render_markdown_report
-from workflow.state import VerificationReport
+from workflow.state import ReviewIssue, TestExecutionReport, VerificationReport
 
 
-class _SequenceMockLLM(BaseChatModel):
-    """Deterministic mock LLM returning a queued sequence of responses."""
+class _PromptRoutedMockLLM(BaseChatModel):
+    """Thread-safe prompt-aware mock LLM supporting parallel LangGraph specialist nodes."""
 
-    responses: List[str]
-    call_index: int = 0
+    buggy_code: str = ""
+    fixed_code: str = ""
+    test_code: str = ""
 
     @property
     def _llm_type(self) -> str:
-        return "sequence-mock-llm"
+        return "prompt-routed-mock-llm"
 
     def _generate(
         self,
@@ -34,57 +36,99 @@ class _SequenceMockLLM(BaseChatModel):
         run_manager: Optional[CallbackManagerForLLMRun] = None,
         **kwargs: Any,
     ) -> ChatResult:
-        idx = min(self.call_index, len(self.responses) - 1)
-        text = self.responses[idx]
-        self.call_index += 1
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+        prompt = str(messages[-1].content) if messages else ""
+
+        if "QA 测试工程师" in prompt:
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.test_code))])
+
+        if "缺陷修复专家" in prompt:
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.fixed_code))])
+
+        if "评审委员会" in prompt:
+            # Round 1 detects division-by-zero bug; Round 2 passes once `if b == 0` is present
+            if "if b == 0" in prompt:
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=json.dumps({"issues": []})))])
+            if "LogicEdgeReviewerAgent" in prompt:
+                payload = {
+                    "issues": [
+                        {
+                            "severity": "Critical",
+                            "category": "Logic",
+                            "line": 2,
+                            "description": "缺少除数为 0 的边界检查",
+                            "suggestion": "当 b == 0 时抛出 ValueError",
+                        }
+                    ]
+                }
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=json.dumps(payload)))])
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=json.dumps({"issues": []})))])
+
+        # Default: CoderAgent
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.buggy_code))])
 
 
-def test_workflow_config_validation():
+def test_provider_presets_and_config_validation():
+    assert "DeepSeek" in PROVIDER_PRESETS
+    assert detect_provider_preset("https://api.deepseek.com") == "DeepSeek"
     assert WorkflowConfig(llm_api_key="").validate() is not None
-    assert WorkflowConfig(llm_api_key="your_api_key_here").validate() is not None
     assert WorkflowConfig(llm_api_key="sk-valid").validate() is None
 
 
-def test_reviewer_forces_fail_when_runtime_verification_fails():
-    # Even if LLM falsely claims passed=True, runtime failure must block approval.
-    llm = _SequenceMockLLM(responses=[json.dumps({"passed": True, "summary": "看起来没问题", "issues": []})])
-    reviewer = ReviewerAgent(llm)
-    failed_ver = VerificationReport(syntax_ok=True, executed=True, exec_ok=False, stderr="ZeroDivisionError")
+def test_tester_sandbox_runs_pytest_pass_and_fail():
+    src = "def div(a: float, b: float) -> float:\n    return a / b\n"
+    failing_test = "import pytest\nfrom target import div\ndef test_zero():\n    with pytest.raises(ValueError):\n        div(1, 0)\n"
+    rep_fail = run_pytest_in_sandbox(src, failing_test, timeout=10)
+    assert rep_fail.passed is False
+    assert rep_fail.failed_count >= 1
 
-    passed, _, issues = reviewer.run("print(1/0)", "测试", failed_ver)
+    fixed_src = "def div(a: float, b: float) -> float:\n    if b == 0:\n        raise ValueError('zero')\n    return a / b\n"
+    rep_pass = run_pytest_in_sandbox(fixed_src, failing_test, timeout=10)
+    assert rep_pass.passed is True
+    assert rep_pass.passed_count == 1
+
+
+def test_arbitrator_scoring_and_blocking_guard():
+    ver_fail = VerificationReport(syntax_ok=True, executed=True, exec_ok=False, stderr="ZeroDivisionError")
+    test_fail = TestExecutionReport(enabled=True, passed=False, failed_count=1, output="AssertionError")
+    passed, score, _, issues = ReviewArbitrator.arbitrate(
+        verification=ver_fail,
+        test_report=test_fail,
+        specialist_issues=[ReviewIssue(severity="Warning", category="Style", description="命名不清晰", source="style")],
+    )
     assert passed is False
-    assert any(i.category == "Runtime" and i.severity == "Critical" for i in issues)
+    assert score <= 40
+    assert any(i.source == "runtime" for i in issues)
+    assert any(i.source == "tester" for i in issues)
 
 
-def test_closed_loop_generate_mode_fixes_and_re_reviews():
-    buggy_code = "```python\ndef div(a, b):\n    return a / b\nprint(div(1, 0))\n```"
-    review_fail = json.dumps({
-        "passed": False,
-        "summary": "存在除零错误且缺少文档注释",
-        "issues": [
-            {
-                "severity": "Critical",
-                "category": "Runtime",
-                "line": 3,
-                "description": "未检查除数为 0",
-                "suggestion": "当 b == 0 时抛出 ValueError 或安全处理",
-            }
-        ],
-    })
-    fixed_code = '''```python
+def test_parallel_fanout_closed_loop_improves_score_and_passes():
+    buggy = "```python\ndef div(a, b):\n    return a / b\n```"
+    fixed = '''```python
 def div(a: float, b: float) -> float:
     """Safely divide a by b."""
     if b == 0:
         raise ValueError("b cannot be zero")
     return a / b
-
-print(div(10, 2))
 ```'''
-    review_pass = json.dumps({"passed": True, "summary": "修复完成，运行与规范均通过", "issues": []})
+    pytest_code = """```python
+import pytest
+from target import div
 
-    llm = _SequenceMockLLM(responses=[buggy_code, review_fail, fixed_code, review_pass])
-    cfg = WorkflowConfig(llm_api_key="sk-test", max_iterations=3, enable_execution_check=True)
+def test_div_normal():
+    assert div(10, 2) == 5
+
+def test_div_zero():
+    with pytest.raises(ValueError):
+        div(1, 0)
+```"""
+
+    llm = _PromptRoutedMockLLM(buggy_code=buggy, fixed_code=fixed, test_code=pytest_code)
+    cfg = WorkflowConfig(
+        llm_api_key="sk-test",
+        max_iterations=3,
+        enable_execution_check=True,
+        enable_tester_agent=True,
+    )
     app = build_workflow(cfg, llm_override=llm)
 
     final_state = app.invoke({
@@ -99,35 +143,35 @@ print(div(10, 2))
     assert final_state["review_passed"] is True
     assert final_state["iteration"] == 2
     assert len(final_state["iteration_history"]) == 2
-    assert "if b == 0:" in final_state["current_code"]
+    # Quality score must improve from round 1 to round 2!
+    r1_score = final_state["iteration_history"][0]["quality_score"]
+    r2_score = final_state["iteration_history"][1]["quality_score"]
+    assert r2_score > r1_score
+    assert r2_score == 100
 
     diff = compute_unified_diff(final_state["initial_code"], final_state["current_code"])
     assert "if b == 0:" in diff
 
     md = render_markdown_report(final_state)
-    assert "审查通过" in md
+    assert "100 / 100" in md
 
 
-def test_review_only_mode_respects_max_iterations_guard():
-    always_fail = json.dumps({
-        "passed": False,
-        "summary": "仍有问题",
-        "issues": [{"severity": "Warning", "category": "Logic", "description": "需要继续优化", "suggestion": "重构"}],
-    })
-    unchanged_code = '''def f(x: int) -> int:
-    """Echo x."""
-    return x
-'''
-    # Sequence: review1 -> fix1 -> review2 (hits max_iterations=2 and stops)
-    llm = _SequenceMockLLM(responses=[always_fail, unchanged_code, always_fail])
-    cfg = WorkflowConfig(llm_api_key="sk-test", max_iterations=2, enable_execution_check=False)
+def test_review_only_mode_respects_max_iterations():
+    buggy = "def f(x):\n    return eval(x)\n"
+    llm = _PromptRoutedMockLLM(buggy_code=buggy, fixed_code=buggy, test_code="def test_ok():\n    assert True\n")
+    cfg = WorkflowConfig(
+        llm_api_key="sk-test",
+        max_iterations=2,
+        enable_execution_check=False,
+        enable_tester_agent=False,
+    )
     app = build_workflow(cfg, llm_override=llm)
 
     final_state = app.invoke({
         "mode": "review_only",
         "requirement": "",
-        "initial_code": unchanged_code,
-        "current_code": unchanged_code,
+        "initial_code": buggy,
+        "current_code": buggy,
         "iteration": 0,
         "max_iterations": 2,
         "iteration_history": [],

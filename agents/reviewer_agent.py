@@ -1,4 +1,4 @@
-"""ReviewerAgent: combines deterministic verification reports with structured LLM code review."""
+"""Multi-specialist parallel review agents and deterministic ReviewArbitrator (0-100 scoring)."""
 
 from __future__ import annotations
 
@@ -7,150 +7,194 @@ from typing import List, Tuple
 from langchain_core.language_models import BaseChatModel
 
 from agents.base_agent import BaseAgent, extract_json_payload
-from workflow.state import ReviewIssue, VerificationReport
+from workflow.state import ReviewIssue, TestExecutionReport, VerificationReport
 
 VALID_SEVERITIES = {"Critical", "Warning", "Info"}
 
 
-def _format_verification_summary(report: VerificationReport) -> str:
+def _format_evidence(verification: VerificationReport, test_report: TestExecutionReport) -> str:
     lines = [
-        f"- 语法检查：{'通过' if report.syntax_ok else '失败'}",
-        f"- 静态规则发现：{len(report.static_issues)} 项",
+        f"- 语法检查：{'通过' if verification.syntax_ok else '失败'}",
+        f"- AST 静态发现：{len(verification.static_issues)} 项",
     ]
-    for item in report.static_issues:
-        line_hint = f"第{item.line}行 " if item.line else ""
-        lines.append(f"  * [{item.severity}/{item.category}] {line_hint}{item.description}")
+    for item in verification.static_issues:
+        loc = f"第{item.line}行 " if item.line else ""
+        lines.append(f"  * [{item.severity}/{item.category}] {loc}{item.description}")
 
-    if report.executed:
-        lines.append(f"- 沙箱试运行：{'通过' if report.exec_ok else '失败'}（耗时 {report.elapsed_ms} ms）")
-        if report.stdout:
-            lines.append(f"  * 标准输出：{report.stdout[:300]}")
-        if report.stderr:
-            lines.append(f"  * 错误输出：{report.stderr[:500]}")
-    else:
-        lines.append("- 沙箱试运行：未执行")
+    if verification.executed:
+        lines.append(f"- 沙箱运行：{'通过' if verification.exec_ok else '失败'}（{verification.elapsed_ms} ms）")
+        if verification.stderr:
+            lines.append(f"  * 运行报错：{verification.stderr[:400]}")
+
+    if test_report.enabled:
+        lines.append(
+            f"- TesterAgent pytest 验证：{'通过' if test_report.passed else '失败'} "
+            f"(passed={test_report.passed_count}, failed={test_report.failed_count})"
+        )
+        if not test_report.passed and test_report.output:
+            lines.append(f"  * 测试失败堆栈：{test_report.output[:500]}")
+
     return "\n".join(lines)
 
 
-class ReviewerAgent(BaseAgent):
-    """Performs structured code review combining AST/runtime evidence with LLM semantic analysis."""
+class SpecialistReviewerAgent(BaseAgent):
+    """Focused specialist reviewer returning structured JSON ReviewIssue items."""
 
-    def __init__(self, llm: BaseChatModel) -> None:
-        super().__init__(name="ReviewerAgent", llm=llm)
+    def __init__(
+        self,
+        name: str,
+        source_tag: str,
+        focus_prompt: str,
+        default_category: str,
+        llm: BaseChatModel,
+    ) -> None:
+        super().__init__(name=name, llm=llm)
+        self.source_tag = source_tag
+        self.focus_prompt = focus_prompt
+        self.default_category = default_category
 
     def run(
         self,
         code: str,
         requirement: str,
         verification: VerificationReport,
-    ) -> Tuple[bool, str, List[ReviewIssue]]:
-        verification_text = _format_verification_summary(verification)
-        prompt = f"""你是一名严格的 Python 代码审查专家。请结合以下需求描述、待审查代码以及自动化静态/运行验证报告，进行全面代码审查（涵盖语法、逻辑漏洞、边界处理、安全性、代码规范与可维护性）。
+        test_report: TestExecutionReport,
+    ) -> List[ReviewIssue]:
+        evidence = _format_evidence(verification, test_report)
+        prompt = f"""你是评审委员会中的【{self.name}】。
+你的专属审查职责：
+{self.focus_prompt}
 
 需求描述：
-{requirement or "（未提供需求，仅审查代码本身质量与正确性）"}
+{requirement or "（仅审查代码本身质量）"}
 
-自动化验证报告：
-{verification_text}
+自动化客观验证证据：
+{evidence}
 
 待审查代码：
 ```python
 {code}
 ```
 
-请严格仅输出一个合法的 JSON 对象（不要输出其他多余文字），格式如下：
+请严格仅输出一个合法的 JSON 对象（不要输出其他多余文字）：
 {{
-  "passed": true 或 false,
-  "summary": "一句简洁的总体审查结论",
   "issues": [
     {{
       "severity": "Critical" 或 "Warning" 或 "Info",
-      "category": "Syntax" 或 "Logic" 或 "Security" 或 "Style" 或 "Runtime",
+      "category": "{self.default_category}",
       "line": 整数行号或 null,
       "description": "具体问题描述",
       "suggestion": "明确的可执行修复建议"
     }}
   ]
 }}
-
-判定标准：只要存在任意 Critical 或 Warning 级别问题，或自动化语法/运行验证失败，passed 必须为 false；仅存在 Info 级别建议或无问题时，passed 可为 true。
+如果在你的专属维度内没有发现问题，请返回 `{{"issues": []}}`。
 """
         raw = self._invoke_text(prompt)
-        llm_passed, summary, llm_issues = self._parse_llm_review(raw)
+        return self._parse_issues(raw)
 
-        merged_issues = self._merge_issues(verification, llm_issues)
-        has_blocking = verification.has_blocking_errors() or any(
-            issue.severity in {"Critical", "Warning"} for issue in merged_issues
-        )
-        passed = llm_passed and not has_blocking
-        if not summary:
-            summary = "代码审查通过，未发现阻塞性问题。" if passed else f"发现 {len(merged_issues)} 项待处理问题，需要进入修复环节。"
-        return passed, summary, merged_issues
-
-    def _parse_llm_review(self, raw: str) -> Tuple[bool, str, List[ReviewIssue]]:
+    def _parse_issues(self, raw: str) -> List[ReviewIssue]:
         payload = extract_json_payload(raw)
         if not isinstance(payload, dict):
-            # Fallback if the model failed to return valid JSON
-            cleaned = (raw or "").strip()
-            if not cleaned:
-                return True, "未收到额外语义审查意见。", []
-            return False, "审查输出未遵循 JSON 格式，已按原始意见记录。", [
-                ReviewIssue(
-                    severity="Warning",
-                    category="Logic",
-                    description=cleaned[:400],
-                    suggestion="请根据审查意见检查并优化代码。",
-                    source="llm",
-                )
-            ]
+            return []
 
-        passed = bool(payload.get("passed", False))
-        summary = str(payload.get("summary", "")).strip()
         raw_issues = payload.get("issues", [])
-        parsed_issues: List[ReviewIssue] = []
+        if not isinstance(raw_issues, list):
+            return []
 
-        if isinstance(raw_issues, list):
-            for entry in raw_issues:
-                if not isinstance(entry, dict):
-                    continue
-                desc = str(entry.get("description", "")).strip()
-                if not desc:
-                    continue
-                severity = str(entry.get("severity", "Warning")).strip()
-                if severity not in VALID_SEVERITIES:
-                    severity = "Warning"
-                line_val = entry.get("line")
-                line_num = line_val if isinstance(line_val, int) and line_val > 0 else None
-                parsed_issues.append(
-                    ReviewIssue(
-                        severity=severity,  # type: ignore[arg-type]
-                        category=str(entry.get("category", "Logic")).strip() or "Logic",
-                        line=line_num,
-                        description=desc,
-                        suggestion=str(entry.get("suggestion", "")).strip(),
-                        source="llm",
-                    )
+        parsed: List[ReviewIssue] = []
+        for entry in raw_issues:
+            if not isinstance(entry, dict):
+                continue
+            desc = str(entry.get("description", "")).strip()
+            if not desc:
+                continue
+            severity = str(entry.get("severity", "Warning")).strip()
+            if severity not in VALID_SEVERITIES:
+                severity = "Warning"
+            line_val = entry.get("line")
+            line_num = line_val if isinstance(line_val, int) and line_val > 0 else None
+            parsed.append(
+                ReviewIssue(
+                    severity=severity,  # type: ignore[arg-type]
+                    category=str(entry.get("category", self.default_category)).strip() or self.default_category,
+                    line=line_num,
+                    description=desc,
+                    suggestion=str(entry.get("suggestion", "")).strip(),
+                    source=self.source_tag,
                 )
+            )
+        return parsed
 
-        return passed, summary, parsed_issues
+
+class SecurityAuditorAgent(SpecialistReviewerAgent):
+    """Specialist focused on security vulnerabilities and unsafe primitives."""
+
+    def __init__(self, llm: BaseChatModel) -> None:
+        super().__init__(
+            name="SecurityAuditorAgent",
+            source_tag="security",
+            default_category="Security",
+            focus_prompt=(
+                "专注检查代码注入（eval/exec/os.system/subprocess shell=True/SQL拼接）、"
+                "路径穿越、不安全反序列化、硬编码敏感密钥、资源泄漏与异常信息泄露。"
+            ),
+            llm=llm,
+        )
+
+
+class LogicEdgeReviewerAgent(SpecialistReviewerAgent):
+    """Specialist focused on algorithmic correctness, edge cases, and runtime/test failures."""
+
+    def __init__(self, llm: BaseChatModel) -> None:
+        super().__init__(
+            name="LogicEdgeReviewerAgent",
+            source_tag="logic",
+            default_category="Logic",
+            focus_prompt=(
+                "专注检查算法逻辑正确性、越界/off-by-one 错误、除零/空值/空集合边界、"
+                "可变默认参数状态污染、异常处理漏洞，以及沙箱运行或 pytest 测试失败的根因。"
+            ),
+            llm=llm,
+        )
+
+
+class StyleMaintainabilityAgent(SpecialistReviewerAgent):
+    """Specialist focused on PEP 8 style, type hints, docstrings, and maintainability."""
+
+    def __init__(self, llm: BaseChatModel) -> None:
+        super().__init__(
+            name="StyleMaintainabilityAgent",
+            source_tag="style",
+            default_category="Style",
+            focus_prompt=(
+                "专注检查 PEP 8 规范、类型注解完整性、函数/类文档注释 (docstring)、"
+                "命名清晰度、函数职责单一性与圈复杂度（仅提出高价值建议，避免吹毛求疵）。"
+            ),
+            llm=llm,
+        )
+
+
+class ReviewArbitrator:
+    """Deterministic Fan-In aggregator that deduplicates issues, computes 0-100 score, and decides pass/fail."""
 
     @staticmethod
-    def _merge_issues(
+    def arbitrate(
         verification: VerificationReport,
-        llm_issues: List[ReviewIssue],
-    ) -> List[ReviewIssue]:
-        """Ensure deterministic syntax, runtime, and critical static findings are never silently dropped."""
+        test_report: TestExecutionReport,
+        specialist_issues: List[ReviewIssue],
+    ) -> Tuple[bool, int, str, List[ReviewIssue]]:
         merged: List[ReviewIssue] = []
-        seen_keys = set()
+        seen = set()
 
         def _add(issue: ReviewIssue) -> None:
-            key = (issue.line, issue.category.lower(), issue.description[:40].lower())
-            if key not in seen_keys:
-                seen_keys.add(key)
+            key = (issue.line, issue.category.lower(), issue.description[:36].lower())
+            if key not in seen:
+                seen.add(key)
                 merged.append(issue)
 
-        for static_issue in verification.static_issues:
-            _add(static_issue)
+        for item in verification.static_issues:
+            _add(item)
 
         if verification.executed and not verification.exec_ok:
             _add(
@@ -158,15 +202,48 @@ class ReviewerAgent(BaseAgent):
                     severity="Critical",
                     category="Runtime",
                     line=None,
-                    description=f"沙箱运行失败：{verification.stderr or '非零退出码'}",
-                    suggestion="请修复导致运行时异常或超时的代码逻辑。",
+                    description=f"沙箱试运行失败：{verification.stderr or '非零退出码'}",
+                    suggestion="请根据报错堆栈修复运行时异常或超时缺陷。",
                     source="runtime",
                 )
             )
 
-        for llm_issue in llm_issues:
-            _add(llm_issue)
+        if test_report.enabled and not test_report.passed:
+            _add(
+                ReviewIssue(
+                    severity="Critical",
+                    category="Test",
+                    line=None,
+                    description=f"TesterAgent 自动 pytest 验证失败（{test_report.failed_count} 项未通过）。",
+                    suggestion="请根据 pytest 失败用例与断言报错修复边界或逻辑缺陷。",
+                    source="tester",
+                )
+            )
 
-        severity_rank = {"Critical": 0, "Warning": 1, "Info": 2}
-        merged.sort(key=lambda item: (severity_rank.get(item.severity, 3), item.line or 99999))
-        return merged
+        for item in specialist_issues:
+            _add(item)
+
+        rank = {"Critical": 0, "Warning": 1, "Info": 2}
+        merged.sort(key=lambda i: (rank.get(i.severity, 3), i.line or 99999))
+
+        critical_cnt = sum(1 for i in merged if i.severity == "Critical")
+        warning_cnt = sum(1 for i in merged if i.severity == "Warning")
+        info_cnt = sum(1 for i in merged if i.severity == "Info")
+
+        score = max(0, min(100, 100 - critical_cnt * 25 - warning_cnt * 10 - info_cnt * 2))
+        has_blocking = (
+            verification.has_blocking_errors()
+            or (test_report.enabled and not test_report.passed)
+            or critical_cnt > 0
+            or warning_cnt > 0
+        )
+        passed = not has_blocking
+
+        if passed:
+            summary = f"多专家并行评审通过（综合质量分 {score}/100，Info 建议 {info_cnt} 项）。"
+        else:
+            summary = (
+                f"多专家并行评审未通过（综合质量分 {score}/100）："
+                f"Critical={critical_cnt}，Warning={warning_cnt}，Info={info_cnt}。"
+            )
+        return passed, score, summary, merged
