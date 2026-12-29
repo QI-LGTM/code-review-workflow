@@ -1,4 +1,4 @@
-"""LangGraph node adapters connecting domain agents to shared workflow state."""
+"""LangGraph node adapters connecting Coder, Verifier, Tester, 3 Parallel Specialists, Arbitrator, and Fixer."""
 
 from __future__ import annotations
 
@@ -8,27 +8,39 @@ from typing import Any, Dict, List
 
 from agents.coder_agent import CoderAgent
 from agents.fixer_agent import FixerAgent
-from agents.reviewer_agent import ReviewerAgent
+from agents.reviewer_agent import (
+    LogicEdgeReviewerAgent,
+    ReviewArbitrator,
+    SecurityAuditorAgent,
+    StyleMaintainabilityAgent,
+)
+from agents.tester_agent import TesterAgent
 from agents.verifier import CodeVerifier
 from workflow.config import WorkflowConfig
-from workflow.state import CodeReviewState, ReviewIssue, VerificationReport
+from workflow.state import CodeReviewState, ReviewIssue, TestExecutionReport, VerificationReport
 
 
 class WorkflowNodes:
-    """Binds domain agents and verifier into LangGraph state-transition nodes."""
+    """Binds all domain agents into LangGraph state-transition nodes."""
 
     def __init__(
         self,
         config: WorkflowConfig,
         coder: CoderAgent,
         verifier: CodeVerifier,
-        reviewer: ReviewerAgent,
+        tester: TesterAgent,
+        security_reviewer: SecurityAuditorAgent,
+        logic_reviewer: LogicEdgeReviewerAgent,
+        style_reviewer: StyleMaintainabilityAgent,
         fixer: FixerAgent,
     ) -> None:
         self.config = config
         self.coder = coder
         self.verifier = verifier
-        self.reviewer = reviewer
+        self.tester = tester
+        self.security_reviewer = security_reviewer
+        self.logic_reviewer = logic_reviewer
+        self.style_reviewer = style_reviewer
         self.fixer = fixer
 
     def coder_node(self, state: CodeReviewState) -> Dict[str, Any]:
@@ -53,55 +65,124 @@ class WorkflowNodes:
             if report.executed
             else "未执行沙箱运行"
         )
-        log_line = (
-            f"[CodeVerifier] 语法{'通过' if report.syntax_ok else '失败'} | "
-            f"静态发现 {len(report.static_issues)} 项 | {exec_note}"
-        )
         return {
             "verification": report.model_dump(),
-            "logs": [log_line],
+            "logs": [
+                f"[CodeVerifier] 语法{'通过' if report.syntax_ok else '失败'} | "
+                f"静态规则发现 {len(report.static_issues)} 项 | {exec_note}"
+            ],
         }
 
-    def reviewer_node(self, state: CodeReviewState) -> Dict[str, Any]:
+    def tester_node(self, state: CodeReviewState) -> Dict[str, Any]:
+        verification = VerificationReport.model_validate(state.get("verification") or {})
+        if not self.config.enable_tester_agent or not verification.syntax_ok:
+            skipped = TestExecutionReport(enabled=False, passed=True)
+            reason = "已关闭" if not self.config.enable_tester_agent else "语法未通过跳过"
+            return {
+                "test_report": skipped.model_dump(),
+                "logs": [f"[TesterAgent] 跳过自动 pytest 验证（{reason}）"],
+            }
+
+        report = self.tester.run(
+            code=state.get("current_code", ""),
+            requirement=state.get("requirement", ""),
+            timeout=max(self.config.execution_timeout, 12),
+        )
+        status = "通过" if report.passed else "失败"
+        return {
+            "test_report": report.model_dump(),
+            "logs": [
+                f"[TesterAgent] 自动 pytest 验证{status}（passed={report.passed_count}, "
+                f"failed={report.failed_count}，耗时 {report.elapsed_ms} ms）"
+            ],
+        }
+
+    def security_reviewer_node(self, state: CodeReviewState) -> Dict[str, Any]:
         started = time.perf_counter()
+        verification = VerificationReport.model_validate(state.get("verification") or {})
+        test_report = TestExecutionReport.model_validate(state.get("test_report") or {})
+        issues = self.security_reviewer.run(
+            code=state.get("current_code", ""),
+            requirement=state.get("requirement", ""),
+            verification=verification,
+            test_report=test_report,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "security_issues": [i.model_dump() for i in issues],
+            "logs": [f"[SecurityAuditor] 并行安全审计完成（发现 {len(issues)} 项，耗时 {elapsed_ms} ms）"],
+        }
+
+    def logic_reviewer_node(self, state: CodeReviewState) -> Dict[str, Any]:
+        started = time.perf_counter()
+        verification = VerificationReport.model_validate(state.get("verification") or {})
+        test_report = TestExecutionReport.model_validate(state.get("test_report") or {})
+        issues = self.logic_reviewer.run(
+            code=state.get("current_code", ""),
+            requirement=state.get("requirement", ""),
+            verification=verification,
+            test_report=test_report,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "logic_issues": [i.model_dump() for i in issues],
+            "logs": [f"[LogicEdgeReviewer] 并行逻辑与边界审查完成（发现 {len(issues)} 项，耗时 {elapsed_ms} ms）"],
+        }
+
+    def style_reviewer_node(self, state: CodeReviewState) -> Dict[str, Any]:
+        started = time.perf_counter()
+        verification = VerificationReport.model_validate(state.get("verification") or {})
+        test_report = TestExecutionReport.model_validate(state.get("test_report") or {})
+        issues = self.style_reviewer.run(
+            code=state.get("current_code", ""),
+            requirement=state.get("requirement", ""),
+            verification=verification,
+            test_report=test_report,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "style_issues": [i.model_dump() for i in issues],
+            "logs": [f"[StyleMaintainability] 并行规范与可维护性审查完成（发现 {len(issues)} 项，耗时 {elapsed_ms} ms）"],
+        }
+
+    def arbitrator_node(self, state: CodeReviewState) -> Dict[str, Any]:
         current_iter = int(state.get("iteration", 0)) + 1
         code = state.get("current_code", "")
         verification = VerificationReport.model_validate(state.get("verification") or {})
+        test_report = TestExecutionReport.model_validate(state.get("test_report") or {})
 
-        passed, summary, issues = self.reviewer.run(
-            code=code,
-            requirement=state.get("requirement", ""),
-            verification=verification,
+        raw_specialist = (
+            list(state.get("security_issues") or [])
+            + list(state.get("logic_issues") or [])
+            + list(state.get("style_issues") or [])
         )
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-        serialized_issues = [issue.model_dump() for issue in issues]
+        specialist_issues = [ReviewIssue.model_validate(item) for item in raw_specialist]
 
-        critical_cnt = sum(1 for i in issues if i.severity == "Critical")
-        warning_cnt = sum(1 for i in issues if i.severity == "Warning")
-        info_cnt = sum(1 for i in issues if i.severity == "Info")
+        passed, score, summary, merged = ReviewArbitrator.arbitrate(
+            verification=verification,
+            test_report=test_report,
+            specialist_issues=specialist_issues,
+        )
+        serialized = [i.model_dump() for i in merged]
 
         record = {
             "iteration": current_iter,
             "code": code,
             "passed": passed,
+            "quality_score": score,
             "summary": summary,
-            "issues": serialized_issues,
+            "issues": serialized,
             "verification": verification.model_dump(),
-            "elapsed_ms": elapsed_ms,
+            "test_report": test_report.model_dump(),
         }
-
-        status_label = "通过" if passed else "未通过"
-        log_line = (
-            f"[ReviewerAgent] 第 {current_iter} 轮审查{status_label}（耗时 {elapsed_ms} ms）"
-            f"：Critical={critical_cnt}, Warning={warning_cnt}, Info={info_cnt}"
-        )
         return {
             "iteration": current_iter,
             "review_passed": passed,
+            "quality_score": score,
             "review_summary": summary,
-            "review_issues": serialized_issues,
+            "review_issues": serialized,
             "iteration_history": [record],
-            "logs": [log_line],
+            "logs": [f"[ReviewArbitrator] 第 {current_iter} 轮汇总裁决：{summary}"],
         }
 
     def fixer_node(self, state: CodeReviewState) -> Dict[str, Any]:
@@ -109,39 +190,38 @@ class WorkflowNodes:
         code = state.get("current_code", "")
         issues = [ReviewIssue.model_validate(item) for item in state.get("review_issues", [])]
         verification = VerificationReport.model_validate(state.get("verification") or {})
+        test_report = TestExecutionReport.model_validate(state.get("test_report") or {})
 
         fixed_code = self.fixer.run(
             code=code,
             requirement=state.get("requirement", ""),
             issues=issues,
             verification=verification,
+            test_report=test_report,
         )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         current_iter = int(state.get("iteration", 1))
         return {
             "current_code": fixed_code,
-            "logs": [f"[FixerAgent] 完成第 {current_iter} 轮代码修复（{len(fixed_code.splitlines())} 行，耗时 {elapsed_ms} ms），送回复审"],
+            "logs": [
+                f"[FixerAgent] 完成第 {current_iter} 轮综合修复（{len(fixed_code.splitlines())} 行，耗时 {elapsed_ms} ms），送回复审闭环"
+            ],
         }
 
 
 def route_entry(state: CodeReviewState) -> str:
-    """Choose entry node: generate code from requirement or review existing code directly."""
     return "review_only" if state.get("mode") == "review_only" else "generate"
 
 
 def should_continue_fixing(state: CodeReviewState) -> str:
-    """Loop to fixer if review failed and max_iterations has not been reached."""
     if state.get("review_passed", False):
         return "end"
     current_iter = int(state.get("iteration", 1))
     max_iters = int(state.get("max_iterations", 3))
-    if current_iter >= max_iters:
-        return "end"
-    return "fix"
+    return "end" if current_iter >= max_iters else "fix"
 
 
 def compute_unified_diff(initial_code: str, final_code: str) -> str:
-    """Compute a unified diff comparing initial code and final repaired code."""
     diff_lines = list(
         difflib.unified_diff(
             initial_code.splitlines(keepends=True),
@@ -155,14 +235,14 @@ def compute_unified_diff(initial_code: str, final_code: str) -> str:
 
 
 def render_markdown_report(state: Dict[str, Any]) -> str:
-    """Export a clean Markdown report of the multi-agent review workflow run."""
     lines: List[str] = [
-        "# 多 Agent 代码审查工作流报告",
+        "# 多专家并行代码审查与闭环修复报告",
         "",
         f"- **运行模式**：{'需求生成 + 闭环审查' if state.get('mode') != 'review_only' else '已有代码直接审查修复'}",
         f"- **最终结论**：{'✅ 审查通过' if state.get('review_passed') else '⚠️ 达到最大迭代次数仍存在待处理项'}",
+        f"- **最终质量评分**：{state.get('quality_score', 0)} / 100",
         f"- **总审查轮次**：{state.get('iteration', 0)} / {state.get('max_iterations', 3)}",
-        f"- **总结**：{state.get('review_summary', '')}",
+        f"- **裁决总结**：{state.get('review_summary', '')}",
         "",
     ]
 
@@ -180,7 +260,8 @@ def render_markdown_report(state: Dict[str, Any]) -> str:
         for idx, issue in enumerate(issues, 1):
             loc = f"第 {issue['line']} 行" if issue.get("line") else "全局"
             lines.append(
-                f"{idx}. **[{issue.get('severity')}/{issue.get('category')}]** ({loc}) {issue.get('description')}"
+                f"{idx}. **[{issue.get('severity')}/{issue.get('category')}/{issue.get('source')}]** ({loc}) "
+                f"{issue.get('description')}"
                 + (f" — 建议：{issue.get('suggestion')}" if issue.get("suggestion") else "")
             )
     lines.append("")
