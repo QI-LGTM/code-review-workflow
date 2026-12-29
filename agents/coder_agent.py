@@ -1,28 +1,29 @@
-from agents.base_agent import BaseAgent
-from workflow.context import WorkflowContext
+"""CoderAgent: generates clean, runnable Python code from natural language requirements."""
+
+from __future__ import annotations
+
+from langchain_core.language_models import BaseChatModel
+
+from agents.base_agent import BaseAgent, extract_python_code
 
 
 class CoderAgent(BaseAgent):
-    """编码Agent：根据需求生成初始Python代码"""
+    """Generates initial Python implementation based on user requirements."""
 
-    def __init__(self):
-        super().__init__("CoderAgent")
+    def __init__(self, llm: BaseChatModel) -> None:
+        super().__init__(name="CoderAgent", llm=llm)
 
-    def run(self, context: WorkflowContext) -> WorkflowContext:
-        context.add_log(f"{self.name} 开始执行")
+    def run(self, requirement: str) -> str:
+        prompt = f"""你是一名资深 Python 工程师。请根据以下需求编写高质量、可直接运行的 Python 代码：
 
-        # 从上下文获取需求，没有则用默认值
-        requirement = context.data.get("requirement", "实现计算两数之和的函数")
+需求描述：
+{requirement}
 
-        # 生成代码（故意保留规范问题：逗号/等号无空格、缺少文档注释）
-        code = f"""
-# 功能：{requirement}
-def add(a,b):
-    # 计算和
-    result=a+b
-    return result
+编写要求：
+1. 严格遵循 PEP 8 规范，包含完整的类型注解和简洁清晰的文档注释 (docstring)。
+2. 妥善处理常见边界条件与异常，优先使用 Python 标准库。
+3. 在 `if __name__ == "__main__":` 中提供简洁的自测示例（不要阻塞等待标准输入 `input()`）。
+4. 只输出纯 Python 代码，不要附带任何额外解释。
 """
-        # 结果写入上下文
-        context.update_data("source_code", code)
-        context.add_log(f"{self.name} 执行完成，已生成代码")
-        return context
+        raw = self._invoke_text(prompt)
+        return extract_python_code(raw)

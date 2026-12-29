@@ -1,43 +1,57 @@
-from agents.base_agent import BaseAgent
-from workflow.context import WorkflowContext
+"""FixerAgent: repairs Python code using structured review issues and runtime error feedback."""
+
+from __future__ import annotations
+
+from typing import List
+
+from langchain_core.language_models import BaseChatModel
+
+from agents.base_agent import BaseAgent, extract_python_code
+from workflow.state import ReviewIssue, VerificationReport
 
 
 class FixerAgent(BaseAgent):
-    """修复Agent：根据审查意见自动修正代码"""
+    """Repairs source code based on review findings and execution errors."""
 
-    def __init__(self):
-        super().__init__("FixerAgent")
+    def __init__(self, llm: BaseChatModel) -> None:
+        super().__init__(name="FixerAgent", llm=llm)
 
-    def run(self, context: WorkflowContext) -> WorkflowContext:
-        context.add_log(f"{self.name} 开始执行")
-        code = context.data.get("source_code", "")
-        fixed_code = code
+    def run(
+        self,
+        code: str,
+        requirement: str,
+        issues: List[ReviewIssue],
+        verification: VerificationReport,
+    ) -> str:
+        issue_lines = []
+        for idx, issue in enumerate(issues, 1):
+            loc = f"第 {issue.line} 行" if issue.line else "全局"
+            suggestion = f"（建议：{issue.suggestion}）" if issue.suggestion else ""
+            issue_lines.append(f"{idx}. [{issue.severity}/{issue.category}] {loc}：{issue.description}{suggestion}")
+        issues_text = "\n".join(issue_lines) if issue_lines else "无具体问题清单，请优化代码规范与健壮性。"
 
-        # 修复1：赋值语句等号补空格
-        lines = fixed_code.split("\n")
-        new_lines = []
-        for line in lines:
-            if "=" in line and " = " not in line and "==" not in line and "def " not in line:
-                line = line.replace("=", " = ")
-            # 修复2：函数参数逗号补空格
-            if "def " in line and "," in line and ", " not in line:
-                line = line.replace(",", ", ")
-            new_lines.append(line)
-        fixed_code = "\n".join(new_lines)
+        runtime_block = ""
+        if verification.executed and not verification.exec_ok and verification.stderr:
+            runtime_block = f"\n沙箱运行报错信息：\n{verification.stderr}\n"
 
-        # 修复3：添加函数文档注释
-        if '"""' not in fixed_code:
-            lines = fixed_code.split("\n")
-            insert_idx = None
-            for i, line in enumerate(lines):
-                if line.strip().startswith("def "):
-                    insert_idx = i + 1
-                    break
-            if insert_idx is not None:
-                lines.insert(insert_idx, '    """计算两个数字之和"""')
-            fixed_code = "\n".join(lines)
+        prompt = f"""你是一名资深 Python 缺陷修复专家。请根据需求描述、审查问题清单与运行报错信息，对以下 Python 代码进行精准修复。
 
-        # 结果写入上下文
-        context.update_data("fixed_code", fixed_code)
-        context.add_log(f"{self.name} 执行完成，已修复代码问题")
-        return context
+需求描述：
+{requirement or "保持原有代码核心功能不变，彻底修复所有缺陷与安全/规范问题。"}
+
+待修复代码：
+```python
+{code}
+```
+
+审查问题清单：
+{issues_text}
+{runtime_block}
+修复要求：
+1. 逐项修复上述 Critical 与 Warning 问题，兼顾代码可读性与 PEP 8 规范。
+2. 保证修复后的代码语法正确、可直接独立运行且不会阻塞等待用户输入。
+3. 只输出修复后的完整 Python 代码，不要附带任何解释说明。
+"""
+        raw = self._invoke_text(prompt)
+        fixed = extract_python_code(raw)
+        return fixed if fixed else code
