@@ -734,12 +734,46 @@ with tabs[4]:
         st.info("运行完成后在此展示每轮质量评分上升曲线，并支持一键回滚到任意轮次的代码快照。")
     else:
         history = res["iteration_history"]
-        chart_data = {
-            "综合质量评分 (0-100)": [int(h.get("quality_score", 0)) for h in history],
-            "问题总数": [len(h.get("issues", [])) for h in history],
-        }
-        st.markdown("**各轮审查质量演进曲线**")
-        st.line_chart(chart_data)
+        round_labels = [f"第 {h.get('iteration', i + 1)} 轮" for i, h in enumerate(history)]
+        scores = [int(h.get("quality_score", 0)) for h in history]
+        issue_counts = [len(h.get("issues", [])) for h in history]
+
+        table_rows = [
+            {
+                "审查轮次": lbl,
+                "综合质量评分 (0-100)": sc,
+                "问题总数": ic,
+                "裁决结果": "✅ 通过" if h.get("passed") else "❌ 未通过",
+            }
+            for lbl, sc, ic, h in zip(round_labels, scores, issue_counts, history)
+        ]
+
+        st.markdown("**各轮审查质量演进**")
+        if len(history) == 1:
+            st.info(
+                f"🎉 当前任务在第 1 轮即完成审查（质量分 **{scores[0]}/100**，问题数 **{issue_counts[0]}** 项），"
+                "单轮数据无法连成折线，已自动切换为柱状图与明细表展示（当触发 2 轮及以上闭环修复时将自动绘制上升折线图）。"
+            )
+            st.bar_chart(
+                {
+                    "指标": ["综合质量评分 (0-100)", "问题总数"],
+                    "数值": [scores[0], issue_counts[0]],
+                },
+                x="指标",
+                y="数值",
+            )
+        else:
+            st.line_chart(
+                {
+                    "审查轮次": round_labels,
+                    "综合质量评分 (0-100)": scores,
+                    "问题总数": issue_counts,
+                },
+                x="审查轮次",
+                y=["综合质量评分 (0-100)", "问题总数"],
+            )
+
+        st.dataframe(table_rows, use_container_width=True, hide_index=True)
 
         for idx, item in enumerate(history):
             it_num = item.get("iteration", idx + 1)

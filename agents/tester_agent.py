@@ -113,6 +113,7 @@ class TesterAgent(BaseAgent):
 要求：
 - 使用 `import target` 或 `from target import ...` 导入被测对象。
 - 仅使用 Python 标准库与 `pytest`，不要依赖网络或外部文件，不要调用 `input()`。
+- **所有测试函数的文档注释、行内注释与断言说明必须全部使用简体中文，禁止使用英文注释。**
 - 只输出纯 Python pytest 测试代码，不要任何额外解释。
 """
         raw = self._invoke_text(prompt)
