@@ -76,15 +76,15 @@ class SpecialistReviewerAgent(BaseAgent):
 {code}
 ```
 
-请严格仅输出一个合法的 JSON 对象（不要输出其他多余文字）：
+请严格仅输出一个合法的 JSON 对象（不要输出其他多余文字），其中 `description` 和 `suggestion` **必须全部使用清晰易懂的简体中文编写，禁止输出英文描述**：
 {{
   "issues": [
     {{
       "severity": "Critical" 或 "Warning" 或 "Info",
       "category": "{self.default_category}",
       "line": 整数行号或 null,
-      "description": "具体问题描述",
-      "suggestion": "明确的可执行修复建议"
+      "description": "具体中文问题描述",
+      "suggestion": "明确的可执行中文修复建议"
     }}
   ]
 }}

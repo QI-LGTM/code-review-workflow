@@ -21,9 +21,10 @@ class CoderAgent(BaseAgent):
 
 编写要求：
 1. 严格遵循 PEP 8 规范，包含完整的类型注解和简洁清晰的文档注释 (docstring)。
-2. 妥善处理常见边界条件与异常，优先使用 Python 标准库。
-3. 在 `if __name__ == "__main__":` 中提供简洁的自测示例（不要阻塞等待标准输入 `input()`）。
-4. 只输出纯 Python 代码，不要附带任何额外解释。
+2. **所有行内注释、函数/类文档字符串 (docstring) 与运行输出提示必须全部使用简体中文，禁止使用英文注释。**
+3. 妥善处理常见边界条件与异常，优先使用 Python 标准库。
+4. 在 `if __name__ == "__main__":` 中提供简洁的自测示例（不要阻塞等待标准输入 `input()`）。
+5. 只输出纯 Python 代码，不要附带任何额外解释。
 """
         raw = self._invoke_text(prompt)
         return extract_python_code(raw)
