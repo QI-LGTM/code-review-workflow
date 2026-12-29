@@ -15,6 +15,7 @@ from agents.tester_agent import run_pytest_in_sandbox
 from workflow.config import PROVIDER_PRESETS, WorkflowConfig, detect_provider_preset
 from workflow.graph import build_workflow
 from workflow.nodes import compute_unified_diff, render_markdown_report
+from workflow.runner import WorkflowTaskRunner, build_rollback_state_from_iteration
 from workflow.state import ReviewIssue, TestExecutionReport, VerificationReport
 
 
@@ -181,3 +182,52 @@ def test_review_only_mode_respects_max_iterations():
     assert final_state["review_passed"] is False
     assert final_state["iteration"] == 2
     assert len(final_state["iteration_history"]) == 2
+
+
+def test_workflow_runner_cancel_resume_and_iteration_rollback():
+    buggy = "def f(x):\n    return x + 1\n"
+    llm = _PromptRoutedMockLLM(buggy_code=buggy, fixed_code=buggy, test_code="def test_ok():\n    assert True\n")
+    cfg = WorkflowConfig(
+        llm_api_key="sk-test",
+        max_iterations=2,
+        enable_execution_check=False,
+        enable_tester_agent=False,
+    )
+    init_state = {
+        "mode": "generate",
+        "requirement": "实现自增函数",
+        "iteration": 0,
+        "max_iterations": 2,
+        "iteration_history": [],
+        "logs": [],
+    }
+
+    runner = WorkflowTaskRunner(config=cfg, initial_state=init_state, llm_override=llm)
+    runner.request_cancel()
+    runner.start()
+    runner.join(timeout=5)
+    snap = runner.snapshot()
+    assert snap["status"] == "cancelled"
+
+    # Inject simulated partial code and verify resume switches to review_only with supplement
+    runner._state["current_code"] = buggy
+    runner._state["initial_code"] = buggy
+    resumed = runner.build_resume_state("增加参数类型检查")
+    assert resumed["mode"] == "review_only"
+    assert "增加参数类型检查" in resumed["requirement"]
+    assert resumed["current_code"] == buggy.strip()
+
+    # Rollback to a specific historical iteration snapshot
+    mock_result = {
+        "requirement": "原需求",
+        "initial_code": "v0",
+        "iteration_history": [
+            {"iteration": 1, "code": "def v1(): pass"},
+            {"iteration": 2, "code": "def v2(): pass"},
+        ],
+    }
+    rb = build_rollback_state_from_iteration(mock_result, 0, "保持 v1 结构", max_iterations=3)
+    assert rb["mode"] == "review_only"
+    assert rb["current_code"] == "def v1(): pass"
+    assert "保持 v1 结构" in rb["requirement"]
+
